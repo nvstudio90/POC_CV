@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import ImageIO
+import os
 
 /// The asynchronous half of the "tracking-by-detection" design. It owns a single
 /// serial queue on which the (expensive) hierarchical CoreML pipeline runs,
@@ -12,7 +13,10 @@ import ImageIO
 /// - Only the most recent full-frame is ever kept for vehicle detection, so the
 ///   detector always works on the freshest frame and its effective rate self-
 ///   limits to whatever the NPU sustains (~10–20 FPS).
-/// - Plate OCR jobs are coalesced per `Vehicle_ID` (latest rect wins).
+/// - Plate OCR jobs are coalesced per `Vehicle_ID` (latest rect wins) and run
+///   in priority order: larger (closer) vehicles first, then first attempts
+///   before retries. When the bounded queue overflows the lowest-priority job
+///   is dropped and reported through `onPlateJobDropped`.
 ///
 /// Results are delivered on `callbackQueue` (the engine's tracking queue) so all
 /// tracker mutations remain serialised.
@@ -20,9 +24,9 @@ final class AsyncDetectionCoordinator {
     private enum Constants {
         /// Every queued plate job retains the full video frame it was submitted
         /// with, so in dense traffic an uncapped queue pins one full-resolution
-        /// buffer per vehicle — enough to get the app jetsam-killed. Oldest
-        /// jobs beyond this cap are dropped and reported as unresolved; the
-        /// engine simply retries once the vehicle has grown.
+        /// buffer per vehicle — enough to get the app jetsam-killed. The
+        /// lowest-priority jobs beyond this cap are dropped and reported via
+        /// `onPlateJobDropped`; the engine resubmits them later.
         static let maxQueuedPlateJobs = 3
     }
 
@@ -33,9 +37,14 @@ final class AsyncDetectionCoordinator {
         var imageSize: CGSize { VisionGeometry.orientedImageSize(of: pixelBuffer, orientation: orientation) }
     }
 
-    var onVehiclesDetected: (([VehicleDetection], CGSize, CMTime) -> Void)?
+    /// Detections plus the exact frame they were computed on.
+    var onVehiclesDetected: (([VehicleDetection], Frame) -> Void)?
     var onPlateResolved: ((PlateResolution?, UUID, CMTime) -> Void)?
+    /// A queued plate job was evicted before it ran (not an OCR failure).
+    var onPlateJobDropped: ((UUID) -> Void)?
     var onError: ((Error) -> Void)?
+
+    private static let log = Logger(subsystem: "com.poccv.tracking", category: "AsyncDetectionCoordinator")
 
     private let pipeline: HierarchicalDetectionPipeline
     private let callbackQueue: DispatchQueue
@@ -44,8 +53,22 @@ final class AsyncDetectionCoordinator {
     private let lock = NSLock()
     private var isBusy = false
     private var pendingFrame: Frame?
-    private var pendingPlateJobs: [UUID: (rect: CGRect, frame: Frame)] = [:]
-    private var plateJobOrder: [UUID] = []
+    private struct PlateJob {
+        let rect: CGRect
+        let frame: Frame
+        let isRetry: Bool
+        let sequence: Int
+
+        /// Higher runs first and is evicted last: the larger, closer vehicle
+        /// (most readable, and soonest to leave the frame), then first attempts
+        /// before retries, then the older job. Ranking first attempts above
+        /// size let a stream of small, distant vehicles starve retries for the
+        /// one vehicle actually close enough to read.
+        var rank: (CGFloat, Int, Int) { (rect.height, isRetry ? 0 : 1, -sequence) }
+    }
+
+    private var pendingPlateJobs: [UUID: PlateJob] = [:]
+    private var plateJobSequence = 0
     private var lastWorkWasDetection = false
 
     init(
@@ -67,26 +90,28 @@ final class AsyncDetectionCoordinator {
         drain()
     }
 
-    /// Requests plate location + OCR for a specific tracked vehicle.
-    func submitPlateResolution(id: UUID, vehicleRect: CGRect, frame: Frame) {
+    /// Requests plate location + OCR for a specific tracked vehicle. `isRetry`
+    /// lowers the job's priority below first attempts.
+    func submitPlateResolution(id: UUID, vehicleRect: CGRect, frame: Frame, isRetry: Bool) {
         var droppedIDs: [UUID] = []
         lock.lock()
-        if pendingPlateJobs[id] == nil { plateJobOrder.append(id) }
-        pendingPlateJobs[id] = (rect: vehicleRect, frame: frame)
-        while plateJobOrder.count > Constants.maxQueuedPlateJobs {
-            let dropped = plateJobOrder.removeFirst()
-            pendingPlateJobs[dropped] = nil
-            droppedIDs.append(dropped)
+        plateJobSequence += 1
+        pendingPlateJobs[id] = PlateJob(rect: vehicleRect, frame: frame, isRetry: isRetry, sequence: plateJobSequence)
+        while pendingPlateJobs.count > Constants.maxQueuedPlateJobs,
+              let lowest = pendingPlateJobs.min(by: { $0.value.rank < $1.value.rank })?.key {
+            pendingPlateJobs[lowest] = nil
+            droppedIDs.append(lowest)
         }
         lock.unlock()
 
         // Dropped jobs must still be reported, otherwise their vehicles stay
         // `.pending` forever and are never re-submitted.
         if droppedIDs.isEmpty == false {
+            Self.log.debug("plate queue full: dropped \(droppedIDs.map(\.logID).joined(separator: ","), privacy: .public)")
             callbackQueue.async { [weak self] in
                 guard let self else { return }
                 for droppedID in droppedIDs {
-                    self.onPlateResolved?(nil, droppedID, frame.timestamp)
+                    self.onPlateJobDropped?(droppedID)
                 }
             }
         }
@@ -98,7 +123,6 @@ final class AsyncDetectionCoordinator {
     func cancelPlateJobs(notIn active: Set<UUID>) {
         lock.lock()
         pendingPlateJobs = pendingPlateJobs.filter { active.contains($0.key) }
-        plateJobOrder.removeAll { pendingPlateJobs[$0] == nil }
         lock.unlock()
     }
 
@@ -106,7 +130,6 @@ final class AsyncDetectionCoordinator {
         lock.lock()
         pendingFrame = nil
         pendingPlateJobs.removeAll()
-        plateJobOrder.removeAll()
         lock.unlock()
         // Hop to the detector queue — the pipeline is confined to it.
         workQueue.async { [weak self] in
@@ -157,13 +180,11 @@ final class AsyncDetectionCoordinator {
     }
 
     private func nextPlateJobLocked() -> Work? {
-        while let id = plateJobOrder.first {
-            plateJobOrder.removeFirst()
-            if let job = pendingPlateJobs.removeValue(forKey: id) {
-                return .plate(id: id, rect: job.rect, frame: job.frame)
-            }
+        guard let id = pendingPlateJobs.max(by: { $0.value.rank < $1.value.rank })?.key,
+              let job = pendingPlateJobs.removeValue(forKey: id) else {
+            return nil
         }
-        return nil
+        return .plate(id: id, rect: job.rect, frame: job.frame)
     }
 
     private func execute(_ work: Work) {
@@ -176,7 +197,7 @@ final class AsyncDetectionCoordinator {
                 do {
                     let detections = try pipeline.detectVehicles(in: frame.pixelBuffer, orientation: frame.orientation)
                     callbackQueue.async { [weak self] in
-                        self?.onVehiclesDetected?(detections, frame.imageSize, frame.timestamp)
+                        self?.onVehiclesDetected?(detections, frame)
                     }
                 } catch {
                     deliver(error)
@@ -199,7 +220,7 @@ final class AsyncDetectionCoordinator {
 
         lock.lock()
         isBusy = false
-        let idle = pendingFrame == nil && plateJobOrder.isEmpty
+        let idle = pendingFrame == nil && pendingPlateJobs.isEmpty
         lock.unlock()
 
         if idle {

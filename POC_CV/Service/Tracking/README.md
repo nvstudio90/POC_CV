@@ -12,13 +12,15 @@ Render / track loop (30 FPS, tracking queue)
   processRenderFrame(image, t)
     ├─ VehicleTracker.track()        optical flow advances every box (t+n)
     ├─ emit VehicleOverlayItem[]     boxes + cached plate labels → UI
-    ├─ submit frame to detector      dropped if the NPU is still busy
-    └─ submit plate OCR on demand    only when a plate is large enough
+    └─ submit frame to detector      dropped if the NPU is still busy
 
 Detector loop (async, ~10–20 FPS, detector serial queue)
   results delivered back on the tracking queue
     ├─ VehicleTracker.reconcile()    IoU-match, correct drift, mint Vehicle_IDs
-    └─ VehiclePlateStore.store()     cache the sharpest plate reading per ID
+    ├─ submit plate OCR on demand    detector's own frame + box, large vehicles first;
+    │                                failed reads retried after 0.25 s (bounded)
+    └─ VehiclePlateStore.store()     cache the sharpest accepted reading per ID
+                                     (valid plate format, OCR confidence ≥ 0.85)
 ```
 
 The detector uses **latest-frame-wins** back-pressure (`AsyncDetectionCoordinator`):

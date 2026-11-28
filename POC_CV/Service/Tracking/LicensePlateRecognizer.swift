@@ -24,6 +24,9 @@ final class LicensePlateRecognizer {
         static let inputHeight = 48
         static let channelCount = 3
         static let ctcBlankIndex = 0
+        /// A time step whose scores are non-negative and sum to 1 within this
+        /// tolerance is treated as an already-softmaxed probability vector.
+        static let probabilitySumTolerance: Float = 0.01
     }
 
     private let configuration: MLModelConfiguration
@@ -152,17 +155,19 @@ final class LicensePlateRecognizer {
         var emittedCount = 0
 
         for step in 0..<timeSteps {
-            // argmax + softmax probability of the winner in one pass.
+            // argmax, plus enough statistics to tell probabilities from logits.
             var bestIndex = 0
             var bestScore = -Float.greatestFiniteMagnitude
-            var maxScore = -Float.greatestFiniteMagnitude
+            var minScore = Float.greatestFiniteMagnitude
+            var scoreSum: Float = 0
             for classIndex in 0..<classCount {
                 let score = base[step * strideT + classIndex * strideC]
                 if score > bestScore {
                     bestScore = score
                     bestIndex = classIndex
                 }
-                if score > maxScore { maxScore = score }
+                minScore = min(minScore, score)
+                scoreSum += score
             }
 
             defer { previousIndex = bestIndex }
@@ -170,12 +175,20 @@ final class LicensePlateRecognizer {
                   bestIndex != previousIndex,
                   bestIndex < characters.count else { continue }
 
-            // Softmax over the class dim for the winning step -> per-char prob.
-            var expSum: Float = 0
-            for classIndex in 0..<classCount {
-                expSum += exp(base[step * strideT + classIndex * strideC] - maxScore)
+            let probability: Float
+            if minScore >= 0, abs(scoreSum - 1) <= Constants.probabilitySumTolerance {
+                // The bundled export already ends in a softmax: the winning
+                // score *is* the character probability. Applying softmax again
+                // flattened every confidence to ~0.003.
+                probability = bestScore
+            } else {
+                // Raw logits (e.g. a re-export without the softmax head).
+                var expSum: Float = 0
+                for classIndex in 0..<classCount {
+                    expSum += exp(base[step * strideT + classIndex * strideC] - bestScore)
+                }
+                probability = expSum > 0 ? 1 / expSum : 0
             }
-            let probability = expSum > 0 ? exp(bestScore - maxScore) / expSum : 0
 
             text += characters[bestIndex]
             confidenceSum += probability

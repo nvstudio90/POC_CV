@@ -28,6 +28,11 @@ enum PlateState: Equatable {
     case pending
     case resolved(text: String)
     case failed
+
+    var isResolved: Bool {
+        if case .resolved = self { return true }
+        return false
+    }
 }
 
 /// A vehicle currently followed by the Vision tracker. Owned and mutated
@@ -80,6 +85,11 @@ final class TrackedVehicle {
             return false
         }
     }
+}
+
+extension UUID {
+    /// Short, stable form of a `Vehicle_ID` for debug logs.
+    var logID: String { String(uuidString.prefix(8)) }
 }
 
 /// Immutable snapshot handed to the UI layer every render frame (30 FPS).

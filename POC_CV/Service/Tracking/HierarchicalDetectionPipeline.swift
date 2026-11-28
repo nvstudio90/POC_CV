@@ -29,6 +29,14 @@ final class HierarchicalDetectionPipeline {
         /// Padding applied around the located plate before OCR.
         static let platePadding: CGFloat = 0.08
         static let minPlateSize: CGFloat = 8
+        /// A plate box within this distance of the vehicle-crop edge (fraction
+        /// of the crop size, at least `minPlateEdgeMargin` px) is treated as
+        /// cut off. OCR on a truncated plate returns a shorter string that can
+        /// still match the plate regex with high confidence (`30A-614.5` →
+        /// `30A6145`, 0.99). The crop lies inside the frame, so this also
+        /// covers plates cut by the frame edge.
+        static let plateEdgeMarginFraction: CGFloat = 0.005
+        static let minPlateEdgeMargin: CGFloat = 2
     }
 
     private let vehicleDetector: VehicleDetector
@@ -87,6 +95,18 @@ final class HierarchicalDetectionPipeline {
             width: plate.rect.width,
             height: plate.rect.height
         )
+
+        // A plate clipped by the vehicle crop (tracker box narrower than the
+        // vehicle, or vehicle cut by the frame edge) cannot be read reliably:
+        // skip it — the engine retries while the vehicle is still in view.
+        let marginX = max(Constants.minPlateEdgeMargin, vehicleCropRect.width * Constants.plateEdgeMarginFraction)
+        let marginY = max(Constants.minPlateEdgeMargin, vehicleCropRect.height * Constants.plateEdgeMarginFraction)
+        guard plate.rect.minX > marginX,
+              plate.rect.minY > marginY,
+              plate.rect.maxX < vehicleCropRect.width - marginX,
+              plate.rect.maxY < vehicleCropRect.height - marginY else {
+            return nil
+        }
 
         // Stage 3: take a sharp plate crop from the *original* full-res frame.
         let plateCropRect = plateRectInFrame.expanded(by: Constants.platePadding, within: bounds).integral

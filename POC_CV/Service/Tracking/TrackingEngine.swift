@@ -4,6 +4,7 @@ import CoreVideo
 import Foundation
 import ImageIO
 import QuartzCore
+import os
 
 /// Facade that fuses the fast Vision tracker (30 FPS) with the slow asynchronous
 /// CoreML detector, exposing a tiny surface to the presentation layer.
@@ -15,10 +16,11 @@ import QuartzCore
 /// render tick (30 FPS) ─► processRenderFrame ─► [trackingQueue]
 /// │                                              ├─ tracker.track()            (optical flow)
 /// │                                              ├─ build + emit overlay        (reads plate store)
-/// │                                              ├─ submit frame to detector    (dropped if busy)
-/// │                                              └─ submit plate OCR on demand
+/// │                                              └─ submit frame to detector    (dropped if busy)
 /// detector queue (async, ~10–20 FPS) ─► results ─► [trackingQueue]
 ///                                                ├─ tracker.reconcile()         (correct + new IDs)
+///                                                └─ submit plate OCR on demand  (detector frame + box)
+/// plate job done ─────────────────────────────────► [trackingQueue]
 ///                                                └─ plate store update
 /// ```
 final class TrackingEngine {
@@ -34,6 +36,19 @@ final class TrackingEngine {
         static let minVehicleHeightPixels: CGFloat = 64
         /// Re-read a plate once the vehicle has grown this much since last OCR.
         static let reocrGrowthFactor: CGFloat = 1.4
+        /// After a failed read, retry once this much video time has passed —
+        /// without waiting for growth. A plate occluded or blurred on the first
+        /// attempt is often readable a few frames later, and a vehicle crossing
+        /// close to the camera may never grow 1.4x before leaving the frame.
+        static let ocrRetryInterval: Double = 0.25
+        /// Retries allowed without growth (growth grants a fresh budget), so
+        /// vehicles with no readable plate (e.g. motorbikes seen from the
+        /// front) cannot flood the OCR queue.
+        static let maxOCRAttemptsWithoutGrowth = 4
+        /// Mean per-character OCR probability required to accept a reading.
+        /// Measured on test.MOV: correct reads 0.83–1.00 (median 0.965),
+        /// misreads that still match the plate regex 0.66–0.96 (median 0.84).
+        static let minPlateConfidence: Float = 0.85
         /// Minimum spacing between vehicle-detection submissions (battery cap).
         static let detectionMinInterval: CFTimeInterval = 1.0 / 30.0
         /// Render frames admitted onto `trackingQueue` but not yet processed.
@@ -43,6 +58,8 @@ final class TrackingEngine {
         static let maxQueuedRenderFrames = 2
     }
 
+    private static let log = Logger(subsystem: "com.poccv.tracking", category: "TrackingEngine")
+
     private let trackingQueue = DispatchQueue(label: "com.poccv.tracking.engine", qos: .userInitiated)
     private let tracker = VehicleTracker()
     private let plateStore = VehiclePlateStore()
@@ -50,6 +67,11 @@ final class TrackingEngine {
 
     private var pendingOCR: Set<UUID> = []
     private var lastOCRHeight: [UUID: CGFloat] = [:]
+    /// Video time (seconds) of the latest OCR submission per vehicle.
+    private var lastOCRAttemptTime: [UUID: Double] = [:]
+    /// Completed OCR attempts per vehicle since its last growth-triggered
+    /// attempt. Jobs evicted from the queue before running don't count.
+    private var ocrAttempts: [UUID: Int] = [:]
     private var lastDetectionSubmit: CFTimeInterval = 0
 
     /// Guards `queuedRenderFrames` — touched from the render tick (state queue)
@@ -59,11 +81,14 @@ final class TrackingEngine {
 
     init() {
         coordinator = AsyncDetectionCoordinator(callbackQueue: trackingQueue)
-        coordinator.onVehiclesDetected = { [weak self] detections, imageSize, timestamp in
-            self?.handleDetections(detections, imageSize: imageSize, timestamp: timestamp)
+        coordinator.onVehiclesDetected = { [weak self] detections, frame in
+            self?.handleDetections(detections, frame: frame)
         }
         coordinator.onPlateResolved = { [weak self] resolution, id, timestamp in
             self?.handlePlateResolution(resolution, for: id, timestamp: timestamp)
+        }
+        coordinator.onPlateJobDropped = { [weak self] id in
+            self?.handlePlateJobDropped(id)
         }
         coordinator.onError = { [weak self] error in
             self?.onError?(error)
@@ -113,8 +138,6 @@ final class TrackingEngine {
                 self.coordinator.submitDetection(frame: frame)
             }
 
-            // 4. Lazily OCR plates that are now large enough.
-            self.scheduleOCRIfNeeded(for: vehicles, frame: frame, imageHeight: frame.imageSize.height)
         }
     }
 
@@ -126,6 +149,8 @@ final class TrackingEngine {
             self.coordinator.reset()
             self.pendingOCR.removeAll()
             self.lastOCRHeight.removeAll()
+            self.lastOCRAttemptTime.removeAll()
+            self.ocrAttempts.removeAll()
             self.lastDetectionSubmit = 0
             self.emitOverlay(for: [])
         }
@@ -133,21 +158,57 @@ final class TrackingEngine {
 
     // MARK: - Detector callbacks (trackingQueue)
 
-    private func handleDetections(_ detections: [VehicleDetection], imageSize: CGSize, timestamp: CMTime) {
-        tracker.reconcile(detections: detections, detectionImageSize: imageSize, timestamp: timestamp)
+    private func handleDetections(_ detections: [VehicleDetection], frame: AsyncDetectionCoordinator.Frame) {
+        let result = tracker.reconcile(detections: detections, detectionImageSize: frame.imageSize, timestamp: frame.timestamp)
         // Drop bookkeeping for vehicles that no longer exist.
         let active = tracker.activeIDs()
         plateStore.retain(ids: active)
         pendingOCR.formIntersection(active)
         lastOCRHeight = lastOCRHeight.filter { active.contains($0.key) }
+        lastOCRAttemptTime = lastOCRAttemptTime.filter { active.contains($0.key) }
+        ocrAttempts = ocrAttempts.filter { active.contains($0.key) }
         coordinator.cancelPlateJobs(notIn: active)
+
+        // Lazily OCR plates that are now large enough — on the detector's own
+        // frame and box. The track's box can lag a fast-moving vehicle by a
+        // few frames; cropping the current render frame with it clipped the
+        // plate (a vehicle crossing near the camera moves ~1,400 px/s).
+        scheduleOCRIfNeeded(confirmed: result.confirmedDetectionRects, frame: frame)
+    }
+
+    /// The job never ran: free the slot without counting an attempt, so the
+    /// vehicle is resubmitted after the normal cooldown.
+    private func handlePlateJobDropped(_ id: UUID) {
+        pendingOCR.remove(id)
+        if tracker.vehicle(for: id)?.plateState == .pending {
+            tracker.setPlateState(.failed, for: id)
+        }
     }
 
     private func handlePlateResolution(_ resolution: PlateResolution?, for id: UUID, timestamp: CMTime) {
         pendingOCR.remove(id)
+        ocrAttempts[id, default: 0] += 1
 
-        guard let resolution, resolution.text.isEmpty == false else {
-            // Allow a later retry (e.g. once the plate is bigger/sharper).
+        // Only readings that look like a plate *and* are confident enough are
+        // kept; anything else counts as a failed attempt and is retried.
+        var accepted: PlateResolution?
+        if let resolution {
+            let plate = PlateValidator.cleanAndValidatePlate(rawText: resolution.text)
+            let verdict: String
+            if plate == nil {
+                verdict = "rejected (not a plate)"
+            } else if resolution.confidence < Constants.minPlateConfidence {
+                verdict = "rejected (low confidence)"
+            } else {
+                verdict = "accepted"
+                accepted = resolution
+            }
+            Self.log.debug("t=\(timestamp.seconds, format: .fixed(precision: 2)) OCR result \(id.logID, privacy: .public): '\(resolution.text, privacy: .public)' conf=\(Double(resolution.confidence), format: .fixed(precision: 3)) -> \(verdict, privacy: .public) plateH=\(Double(resolution.sourceHeight), format: .fixed(precision: 0))")
+        } else {
+            Self.log.debug("t=\(timestamp.seconds, format: .fixed(precision: 2)) OCR result \(id.logID, privacy: .public): no reading (no plate found or plate at frame edge)")
+        }
+
+        guard let accepted else {
             if tracker.vehicle(for: id)?.plateState == .pending {
                 tracker.setPlateState(.failed, for: id)
             }
@@ -157,7 +218,7 @@ final class TrackingEngine {
         // Note: `lastOCRHeight` is recorded at submit time (vehicle-box height).
         // `resolution.sourceHeight` is the *plate* height — comparing that with
         // vehicle heights made `grewEnough` always true and re-OCR'd endlessly.
-        plateStore.store(resolution, for: id, at: timestamp)
+        plateStore.store(accepted, for: id, at: timestamp)
         // Always surface the *best* stored reading (may be an earlier, sharper one).
         if let best = plateStore.record(for: id) {
             tracker.setPlateState(.resolved(text: best.text), for: id)
@@ -166,27 +227,37 @@ final class TrackingEngine {
 
     // MARK: - OCR scheduling (trackingQueue)
 
-    private func scheduleOCRIfNeeded(for vehicles: [TrackedVehicle], frame: AsyncDetectionCoordinator.Frame, imageHeight: CGFloat) {
-        let minHeight = max(Constants.minVehicleHeightPixels, imageHeight * Constants.minVehicleHeightFraction)
+    /// `confirmed` maps each track confirmed by this detection pass to the
+    /// detection box that confirmed it, in `frame`'s image space.
+    private func scheduleOCRIfNeeded(confirmed: [UUID: CGRect], frame: AsyncDetectionCoordinator.Frame) {
+        let minHeight = max(Constants.minVehicleHeightPixels, frame.imageSize.height * Constants.minVehicleHeightFraction)
+        let now = frame.timestamp.seconds
 
-        for vehicle in vehicles {
-            guard vehicle.boundingBox.height >= minHeight else { continue }
+        // Largest first, matching the plate queue's priority.
+        for (id, rect) in confirmed.sorted(by: { $0.value.height > $1.value.height }) {
+            guard let vehicle = tracker.vehicle(for: id) else { continue }
+            guard rect.height >= minHeight else { continue }
             guard pendingOCR.contains(vehicle.id) == false else { continue }
 
             let grewEnough: Bool
             if let previous = lastOCRHeight[vehicle.id] {
-                grewEnough = vehicle.boundingBox.height > previous * Constants.reocrGrowthFactor
+                grewEnough = rect.height > previous * Constants.reocrGrowthFactor
             } else {
                 grewEnough = true
             }
 
             let needsRead: Bool
             switch vehicle.plateState {
-            case .resolved, .failed:
-                // Retry/upgrade only once the vehicle is meaningfully closer —
-                // retrying a failed read every frame floods the OCR queue,
-                // which delays detection passes and destabilises the tracker.
+            case .resolved:
+                // Upgrade a good reading only once the vehicle is meaningfully closer.
                 needsRead = grewEnough
+            case .failed:
+                // Retry after a short cooldown, with a bounded budget — retrying
+                // every frame would flood the OCR queue, delay detection passes
+                // and destabilise the tracker.
+                let cooledDown = now - (lastOCRAttemptTime[vehicle.id] ?? -.infinity) >= Constants.ocrRetryInterval
+                let budgetLeft = ocrAttempts[vehicle.id, default: 0] < Constants.maxOCRAttemptsWithoutGrowth
+                needsRead = grewEnough || (cooledDown && budgetLeft)
             case .unknown:
                 needsRead = true
             case .pending:
@@ -194,14 +265,22 @@ final class TrackingEngine {
             }
             guard needsRead else { continue }
 
+            Self.log.debug("t=\(frame.timestamp.seconds, format: .fixed(precision: 2)) OCR submit \(vehicle.id.logID, privacy: .public) state=\(String(describing: vehicle.plateState), privacy: .public) box=\(VehicleTracker.describe(rect), privacy: .public)")
+            // Upgrades of a resolved plate and re-reads after a completed failed
+            // attempt yield to vehicles that have no reading attempt yet (a
+            // first attempt evicted from the queue is not a retry).
+            let isRetry = vehicle.plateState.isResolved || ocrAttempts[vehicle.id, default: 0] > 0
+
             pendingOCR.insert(vehicle.id)
-            // Record the vehicle height this attempt was made at, so the next
-            // attempt requires real growth (applies to failures too).
-            lastOCRHeight[vehicle.id] = vehicle.boundingBox.height
+            // Record the vehicle height this attempt was made at, so a growth
+            // retry requires real growth; growth also refreshes the retry budget.
+            lastOCRHeight[vehicle.id] = rect.height
+            if grewEnough { ocrAttempts[vehicle.id] = 0 }
+            lastOCRAttemptTime[vehicle.id] = now
             if case .unknown = vehicle.plateState {
                 tracker.setPlateState(.pending, for: vehicle.id)
             }
-            coordinator.submitPlateResolution(id: vehicle.id, vehicleRect: vehicle.boundingBox, frame: frame)
+            coordinator.submitPlateResolution(id: vehicle.id, vehicleRect: rect, frame: frame, isRetry: isRetry)
         }
     }
 

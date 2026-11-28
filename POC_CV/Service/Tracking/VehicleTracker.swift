@@ -135,6 +135,10 @@ final class VehicleTracker {
     struct ReconcileResult {
         /// Vehicles that received a brand-new `Vehicle_ID` this pass.
         let newVehicleIDs: [UUID]
+        /// Every track confirmed by a detection this pass, with that detection's
+        /// box. The box is exactly aligned with the detector's frame, unlike the
+        /// track's own box, which can lag a fast-moving vehicle.
+        let confirmedDetectionRects: [UUID: CGRect]
     }
 
     /// Associates fresh YOLO detections with existing tracks (greedy IoU),
@@ -148,7 +152,7 @@ final class VehicleTracker {
         timestamp: CMTime
     ) -> ReconcileResult {
         var unmatchedVehicleIDs = Set(vehicles.keys)
-        var confirmedIDs = Set<UUID>()
+        var confirmedRects: [UUID: CGRect] = [:]
         var unmatchedDetections: [VehicleDetection] = []
 
         // Greedy match: strongest detections first.
@@ -156,7 +160,7 @@ final class VehicleTracker {
             if let match = bestMatch(for: detection, among: unmatchedVehicleIDs) {
                 correct(vehicle: match, with: detection, imageSize: detectionImageSize, timestamp: timestamp)
                 unmatchedVehicleIDs.remove(match.id)
-                confirmedIDs.insert(match.id)
+                confirmedRects[match.id] = detection.rect
             } else {
                 unmatchedDetections.append(detection)
             }
@@ -182,13 +186,17 @@ final class VehicleTracker {
             let vehicle = makeVehicle(from: detection, imageSize: detectionImageSize, timestamp: timestamp)
             vehicles[vehicle.id] = vehicle
             newVehicleIDs.append(vehicle.id)
-            confirmedIDs.insert(vehicle.id)
-            Self.log.debug("track \(Self.shortID(vehicle.id), privacy: .public) created class=\(detection.classIndex) rect=\(Self.describe(detection.rect), privacy: .public)")
+            confirmedRects[vehicle.id] = detection.rect
+            Self.log.debug("t=\(timestamp.seconds, format: .fixed(precision: 2)) track \(vehicle.id.logID, privacy: .public) created class=\(detection.classIndex) rect=\(Self.describe(detection.rect), privacy: .public)")
         }
 
-        mergeDuplicates(confirmedIDs: confirmedIDs)
+        // A surviving duplicate inherits the confirming box of the track it absorbed.
+        for (survivorID, absorbedID) in mergeDuplicates(confirmedIDs: Set(confirmedRects.keys)) {
+            confirmedRects[survivorID] = confirmedRects.removeValue(forKey: absorbedID)
+        }
+        confirmedRects = confirmedRects.filter { vehicles[$0.key] != nil }
 
-        return ReconcileResult(newVehicleIDs: newVehicleIDs)
+        return ReconcileResult(newVehicleIDs: newVehicleIDs, confirmedDetectionRects: confirmedRects)
     }
 
     // MARK: - Accessors (tracking queue only)
@@ -242,10 +250,12 @@ final class VehicleTracker {
         vehicle.framesSinceCorrection = 0
 
         // The tracker still agrees with the detector: keep it, its box is newer.
-        guard VisionGeometry.iou(vehicle.boundingBox, detection.rect) < Constants.reseedIoU else { return }
+        let iou = VisionGeometry.iou(vehicle.boundingBox, detection.rect)
+        guard iou < Constants.reseedIoU else { return }
 
         // Drifted: re-seed from the authoritative detection box. That starts a
         // new Vision tracker, so the old one must be released.
+        Self.log.debug("t=\(timestamp.seconds, format: .fixed(precision: 2)) track \(vehicle.id.logID, privacy: .public) reseeded iou=\(Double(iou), format: .fixed(precision: 2)) \(Self.describe(vehicle.boundingBox), privacy: .public) -> \(Self.describe(detection.rect), privacy: .public)")
         retire(vehicle.trackingRequest)
         vehicle.boundingBox = detection.rect
         vehicle.trackingRequest = makeRequest(for: detection.rect, imageSize: imageSize)
@@ -254,7 +264,10 @@ final class VehicleTracker {
     /// Folds an unconfirmed track into a confirmed track it overlaps heavily —
     /// the same vehicle tracked twice. The identity already carrying plate
     /// information survives and adopts the confirmed geometry and tracker.
-    private func mergeDuplicates(confirmedIDs: Set<UUID>) {
+    /// - Returns: `(survivor, absorbed)` pairs where the survivor took over the
+    ///   absorbed confirmed track's geometry and tracker.
+    private func mergeDuplicates(confirmedIDs: Set<UUID>) -> [(UUID, UUID)] {
+        var adoptions: [(UUID, UUID)] = []
         for staleID in Array(vehicles.keys) where confirmedIDs.contains(staleID) == false {
             guard let stale = vehicles[staleID] else { continue }
             let duplicateOf = vehicles.values.first { other in
@@ -277,11 +290,13 @@ final class VehicleTracker {
                 // The request (and its live tracker) changes owner: not retired.
                 stale.trackingRequest = fresh.trackingRequest
                 vehicles[fresh.id] = nil
-                Self.log.debug("track \(Self.shortID(fresh.id), privacy: .public) merged into \(Self.shortID(staleID), privacy: .public)")
+                adoptions.append((staleID, fresh.id))
+                Self.log.debug("track \(fresh.id.logID, privacy: .public) merged into \(staleID.logID, privacy: .public)")
             } else {
-                remove(id: staleID, reason: "duplicate of \(Self.shortID(fresh.id))")
+                remove(id: staleID, reason: "duplicate of \(fresh.id.logID)")
             }
         }
+        return adoptions
     }
 
     private func makeVehicle(
@@ -309,14 +324,10 @@ final class VehicleTracker {
     private func remove(id: UUID, reason: String) {
         guard let vehicle = vehicles.removeValue(forKey: id) else { return }
         retire(vehicle.trackingRequest)
-        Self.log.debug("track \(Self.shortID(id), privacy: .public) removed: \(reason, privacy: .public)")
+        Self.log.debug("track \(id.logID, privacy: .public) removed: \(reason, privacy: .public)")
     }
 
-    private static func shortID(_ id: UUID) -> String {
-        String(id.uuidString.prefix(8))
-    }
-
-    private static func describe(_ rect: CGRect) -> String {
+    static func describe(_ rect: CGRect) -> String {
         String(format: "(%.0f,%.0f %.0fx%.0f)", rect.minX, rect.minY, rect.width, rect.height)
     }
 
