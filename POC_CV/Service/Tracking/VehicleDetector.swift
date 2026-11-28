@@ -13,9 +13,12 @@ final class VehicleDetector {
         static let fallbackInputSize = 640
         static let confidenceThreshold: Float = 0.35
         static let maxDetections = 20
-        /// `nil` accepts every class the model emits. Set to COCO vehicle ids
-        /// `[2, 3, 5, 7]` (car/motorcycle/bus/truck) if using a COCO export.
-        static let allowedClassIndices: Set<Int>? = nil
+        /// The bundled `yolo26n` is a COCO export (80 classes): keep only the
+        /// vehicle ids car/motorcycle/bus/truck. Accepting every class let
+        /// people and objects become "vehicles" that could inherit a departed
+        /// vehicle's track and plate. Update this when swapping in a model
+        /// fine-tuned on custom vehicle classes (`nil` accepts every class).
+        static let allowedClassIndices: Set<Int>? = [2, 3, 5, 7]
     }
 
     private let configuration: MLModelConfiguration

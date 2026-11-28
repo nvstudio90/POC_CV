@@ -38,9 +38,13 @@ final class TrackedVehicle {
     var boundingBox: CGRect
     var confidence: Float
     var lastUpdated: CMTime
+    /// Detector class of the most recent matching detection.
+    var classIndex: Int
 
     /// Live Vision tracking request (carries the optical-flow observation across
-    /// frames). Recreated whenever the detector supplies a fresh correction.
+    /// frames). Only replaced when the detector finds the tracker has drifted;
+    /// the replaced request must be retired through `VehicleTracker` so Vision
+    /// releases its tracker.
     var trackingRequest: VNTrackObjectRequest
     /// Consecutive detector passes in which this track had no matching detection.
     var missedDetections: Int
@@ -53,16 +57,28 @@ final class TrackedVehicle {
         boundingBox: CGRect,
         confidence: Float,
         lastUpdated: CMTime,
+        classIndex: Int,
         trackingRequest: VNTrackObjectRequest
     ) {
         self.id = id
         self.boundingBox = boundingBox
         self.confidence = confidence
         self.lastUpdated = lastUpdated
+        self.classIndex = classIndex
         self.trackingRequest = trackingRequest
         self.missedDetections = 0
         self.framesSinceCorrection = 0
         self.plateState = .unknown
+    }
+
+    /// `true` once OCR has been requested or produced a reading for this track.
+    var hasPlateInfo: Bool {
+        switch plateState {
+        case .resolved, .pending:
+            return true
+        case .unknown, .failed:
+            return false
+        }
     }
 }
 

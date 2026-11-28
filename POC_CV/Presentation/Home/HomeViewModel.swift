@@ -62,6 +62,10 @@ final class HomeViewModel: HomeViewModelProtocol {
     private let minFPS = 1
     private let maxFPS = 60
     private let seekTolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
+    /// After a seek while paused, the decoded frame can reach the video output
+    /// slightly after the seek completes: poll for it this many times.
+    private let pausedSeekFrameMaxAttempts = 20
+    private let pausedSeekFrameRetryInterval: DispatchTimeInterval = .milliseconds(30)
 
     private var videoURL: URL?
     private var asset: AVURLAsset?
@@ -275,6 +279,7 @@ final class HomeViewModel: HomeViewModelProtocol {
         emitTimeline(current: normalizedTime(time).seconds, duration: duration.seconds)
 
         let targetTime = normalizedTime(time)
+        let seekGeneration = generation
         player.seek(to: targetTime, toleranceBefore: seekTolerance, toleranceAfter: seekTolerance) { [weak self] _ in
             guard let self else { return }
             self.stateQueue.async { [weak self] in
@@ -284,8 +289,28 @@ final class HomeViewModel: HomeViewModelProtocol {
                 } else {
                     self.setPlaybackState(.paused)
                     self.notifyStatus("Seeked to \(self.formatSeconds(targetTime.seconds)).")
+                    self.showFrameAfterPausedSeekLocked(at: targetTime, seekGeneration: seekGeneration)
                 }
             }
+        }
+    }
+
+    /// While paused nothing pulls frames from the video output (the analysis
+    /// timer only runs while playing), so after a seek the screen would keep
+    /// showing the pre-seek frame. Pull the frame at the new position once.
+    private func showFrameAfterPausedSeekLocked(at time: CMTime, seekGeneration: Int, attempt: Int = 0) {
+        // A newer seek, play or stop supersedes this one.
+        guard seekGeneration == generation, case .paused = playbackState, let output = videoOutput else { return }
+
+        if let sourceBuffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil),
+           let pixelBuffer = pixelBufferConverter.convertToBGRA(sourceBuffer) {
+            emitFrame(makeFrame(from: pixelBuffer, presentationTime: time))
+            return
+        }
+
+        guard attempt + 1 < pausedSeekFrameMaxAttempts else { return }
+        stateQueue.asyncAfter(deadline: .now() + pausedSeekFrameRetryInterval) { [weak self] in
+            self?.showFrameAfterPausedSeekLocked(at: time, seekGeneration: seekGeneration, attempt: attempt + 1)
         }
     }
 
