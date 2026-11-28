@@ -40,7 +40,7 @@ Build: thành công, 0 lỗi, không thêm warning mới. App chạy 2 lượt c
 |---|---|---|
 | Lỗi `Exceeded maximum allowed number of Trackers` | 46.624 | **0** |
 | Lần tracking của Vision thất bại | Gần như mọi khung (sau ~3 s) | **0** |
-| Ô tô đọc đúng biển / đọc sai | 5/6 – 0 | 5/6 – 0 (Camry `30A-614.58` vẫn sót, xem L-04) |
+| Ô tô đọc đúng biển / đọc sai | 5/6 – 0 | 5/6 – 0. Camry `30A-614.58`: ở lượt chạy có log thì đọc được nhưng quá muộn, khi xe đã ra mép (xem L-04) |
 | Hộp ma còn lại sau khi xe rời khung | 4/5 xe | **0** trong các ảnh chụp |
 | Hai hộp cho cùng một xe | 1 lần (Honda, 00:04) | **0** trong các ảnh chụp |
 | Nhãn trôi sang đối tượng khác | Có (nhãn taxi bám vào xe máy) | Không quan sát thấy |
@@ -67,6 +67,48 @@ CPU tăng vì **optical-flow tracking giờ mới thực sự chạy**. Trước
 Chỉ chạy trên simulator, với một video. Ảnh chụp lấy mẫu 1 ảnh/giây nên có thể bỏ lỡ lỗi chỉ xuất hiện chớp nhoáng giữa hai lần chụp. Các quy tắc mới (ngưỡng IoU, quy tắc mép khung trái/phải/dưới) được chỉnh cho camera nhìn dọc đường như video này; cần kiểm lại với góc camera khác.
 
 **Kết luận sau sửa:** hạng mục tracking (TC-05, TC-15) và tua khi pause (TC-10) chuyển từ ❌ sang ✅ trên simulator. Việc còn lại trước khi nghiệm thu chính thức: L-04, và đo CPU/bộ nhớ trên thiết bị thật (L-05, L-10).
+
+## A0b. Cập nhật 2: đã sửa L-04 và L-11 (28/11/2026)
+
+### Thay đổi trong code
+
+| File | Thay đổi |
+|---|---|
+| `LicensePlateRecognizer.swift` | **L-11:** khi output của model đã là xác suất (không âm, tổng = 1), dùng thẳng xác suất của ký tự thắng, không áp softmax lần nữa. Nếu model xuất logits thì vẫn tính softmax như cũ. |
+| `TrackingEngine.swift` | **L-04:** <br>• **OCR chạy trên khung hình và hộp của chính lần detection** (gửi ngay trong callback của detector), không dùng khung render hiện tại cắt theo hộp tracker có thể bị trễ. <br>• Lần đọc thất bại được **thử lại sau 0,25 s** (tối đa 4 lần nếu xe không lớn thêm; xe lớn gấp 1,4 lần thì được tính lại từ đầu). <br>• Chỉ chấp nhận kết quả **đúng định dạng biển số và có độ tin cậy ≥ 0,85**. Kết quả bị loại được tính là thất bại và sẽ thử lại. <br>• Job bị đẩy khỏi hàng đợi không tính là một lần thử. |
+| `HierarchicalDetectionPipeline.swift` | **L-04:** không OCR biển số chạm mép crop xe, vì đó là biển bị cắt. Quy tắc này bao gồm cả biển chạm mép khung hình. |
+| `AsyncDetectionCoordinator.swift` | **L-04:** hàng đợi OCR ưu tiên **xe lớn (gần) trước**, sau đó đến lần đọc đầu tiên trước lần thử lại. Khi đầy thì loại job có ưu tiên thấp nhất và báo riêng qua `onPlateJobDropped`. Callback detection trả thêm khung hình đã dùng. |
+| `VehicleTracker.swift`, `TrackingModels.swift` | `reconcile` trả về hộp detection đã xác nhận từng track. Thêm log debug vòng đời track, OCR và hàng đợi (subsystem `com.poccv.tracking`, chỉ hiện khi xem log ở mức debug). |
+| `Service/Tracking/README.md` | Cập nhật sơ đồ luồng: OCR được gửi từ vòng detector, không còn từ vòng render. |
+
+### Quá trình sửa (các phương án đã thử)
+
+| Phiên bản | Kết quả trên simulator | Vấn đề |
+|---|---|---|
+| Thử lại sau 0,25 s + loại biển chạm mép **khung hình** | 2 lượt: Camry 1/2; taxi Kia 1/2 | Thử lại làm tràn hàng đợi (36–40 job bị loại mỗi lượt), job bị loại bị tính là thất bại; taxi Kia bị bỏ đói |
+| + hàng đợi ưu tiên "lần đọc đầu > thử lại" | 2 lượt: đủ 6 xe nhưng **chấp nhận `30A-614.5` (sai)** ở cả 2 lượt | Biển bị cắt bởi mép **crop xe** (hộp tracker hẹp hơn xe), độ tin cậy vẫn 0,989 |
+| + loại biển chạm mép crop xe | 3 lượt: Camry 0/3, Kia 2/3 | Hộp tracker trễ so với xe đi ngang nhanh (~1.400 px/s) nên crop cắt mất biển; lần thử lại của Kia bị các xe nhỏ ở xa chiếm chỗ |
+| **+ OCR trên khung/hộp của detection, ưu tiên xe lớn (bản cuối)** | **3 lượt: đủ 6/6 biển cả 3 lượt, 0 đọc sai** | — |
+
+### Kết quả bản cuối (3 lượt chạy toàn bộ video)
+
+| Chỉ số | Trước (sau A0) | Lượt 12 | Lượt 13 | Lượt 14 |
+|---|---|---|---|---|
+| Biển đọc đúng | 5/6 (Camry sót hoặc muộn) | **6/6** | **6/6** | **6/6** |
+| Lần đọc sai được chấp nhận | 0 | 0 | 0 | 0 |
+| Kết quả bị loại vì độ tin cậy < 0,85 | (không có ngưỡng) | 0 | 1 (`30L-61329`, 0,77) | 1 (`30V 4495`, 0,84) |
+| Camry `30A-614.58`: khung đọc được | — | t=23,69 | t=23,68 | t=23,71 |
+| Số lần gửi OCR / job bị loại khỏi hàng đợi | 87 / 3 | 127 / 6 | 130 / 8 | 132 / 9 |
+| Lỗi tracker Vision | 0 | 0 | 0 | 0 |
+| CPU trung vị (simulator) | ~450% | 446% | 467% | 448% |
+
+Nhãn Camry hiện trên màn hình ở 00:24 trong cả 3 lượt. Ở lượt 13, nhãn hiện khi xe còn nằm trọn trong khung ([l04_fixed_22-25s.png](report_assets/l04_fixed_22-25s.png), mỗi hàng là một lượt). Taxi Kia được đọc ngay từ lần detection đầu tiên (t=0,00).
+
+### Giới hạn
+
+- Chỉ kiểm trên simulator với một video. Ngưỡng 0,85 và chu kỳ thử lại 0,25 s được chọn theo số đo trên video này.
+- Khi chạy offline trên toàn video, khoảng 1/3 số lần đọc sai mà vẫn khớp regex có độ tin cậy ≥ 0,85 (ví dụ `30A-81235` 0,90, `30V-4405` 0,96). Trong 3 lượt cuối không lần nào lọt qua, nhưng chưa đảm bảo cho dữ liệu khác. Bước tiếp theo nên là **bỏ phiếu qua nhiều lần đọc** cho mỗi xe (chỉ hiển thị khi ≥ 2 lần đọc trùng nhau), hoặc fine-tune OCR (Phần B).
+- Độ trễ từ khung đọc được tới lúc hiện nhãn vẫn khoảng 0,25–0,35 s trên simulator. Cần đo lại trên iPhone thật.
 
 ## A1. Kết luận nhanh (lần nghiệm thu đầu, trước khi sửa)
 
@@ -189,10 +231,73 @@ Mức độ: **Cao** = chặn tính năng chính · **Trung bình** = sai hành 
 - **Nguyên nhân:** Khung hình chỉ được lấy trong `captureFrameForDetectionLocked()`, hàm này chỉ chạy khi trạng thái là `.playing` ([HomeViewModel.swift:326](POC_CV/Presentation/Home/HomeViewModel.swift:326)). Khi seek với `autoplay == false` ([HomeViewModel.swift:284-287](POC_CV/Presentation/Home/HomeViewModel.swift:284)), code chỉ đổi trạng thái mà không lấy khung mới.
 - **Hướng sửa:** Trong completion của `seek` khi không autoplay, lấy 1 pixel buffer tại `targetTime` (qua `AVPlayerItemVideoOutput` hoặc `AVAssetImageGenerator`) rồi `emitFrame(...)`.
 
-### L-04 (Trung bình): Bỏ sót xe Toyota đen `30A-614.58` (00:23–00:24)
+### L-04 (Trung bình): Bỏ sót xe Toyota đen `30A-614.58` (00:23–00:24) (✅ ĐÃ SỬA, xem A0b)
 
-- Biển rõ, xe chiếm gần nửa khung hình, nhưng không hiển thị ở cả 2 lượt chạy. **Chưa xác định được nguyên nhân** vì app không log theo từng tầng. Các giả thuyết: (a) bị che bởi xe bán đồ chơi ở 00:23; (b) ảnh hưởng của L-01; (c) OCR trả chuỗi không khớp regex `PlateValidator`.
-- **Đề xuất:** Thêm log debug cho từng tầng (số xe phát hiện, độ tin cậy định vị biển số, chuỗi OCR thô trước khi validate), rồi chạy lại đoạn 00:22–00:25.
+**Trạng thái: ✅ ĐÃ SỬA.** Đọc đúng ở 3/3 lượt kiểm thử lại. Phần dưới là kết quả điều tra trước khi sửa.
+
+Biển rõ, xe chiếm gần nửa khung hình, nhưng không hiển thị ở 2 lượt chạy đầu.
+
+#### Cách điều tra
+
+1. **Chạy offline từng khung hình:** biên dịch nguyên code `Service/Tracking/*.swift` của app thành công cụ dòng lệnh macOS. Chạy 3 model trên 1/3 số khung hình của đoạn 22,0–25,5 s (≈10 khung/giây) và ghi kết quả từng tầng: phát hiện xe, định vị biển số, OCR, regex.
+2. **Log theo tầng trong app** (mức debug, subsystem `com.poccv.tracking`): tạo/xoá/seed lại track, gửi OCR, kết quả OCR, job biển số bị loại khỏi hàng đợi. Chạy lại toàn bộ video trên simulator và đối chiếu với ảnh chụp 1 ảnh/giây.
+
+#### Kết quả chạy offline: model đọc được, nhưng chỉ trong khoảng ~0,4 giây
+
+| Thời điểm (s) | Tầng 1: phát hiện xe | Tầng 2: định vị biển số | Tầng 3: OCR |
+|---|---|---|---|
+| 23,39 – 23,49 | ✅ Có (h = 576–623 px) | ❌ NONE: nửa đầu xe **bị bó đồ chơi của người bán hàng rong che** | (không chạy) |
+| 23,59 – 23,89 | ✅ | ✅ conf 0,78–0,95 | ✅ **`30A-614.58`** ở 4/4 khung lấy mẫu |
+| 23,99 | ✅ | ⚠️ biển bị cắt ở mép trái | ❌ `0A-614.58`, regex loại |
+| ≥ 24,09 | Xe ra khỏi khung | | |
+
+Như vậy **model không phải nguyên nhân**. Biển chỉ đọc được trong khoảng 23,55–23,95 s: trước đó bị che, sau đó xe (đi ngang, rất gần camera) ra khỏi mép trái.
+
+#### Kết quả log trong app (lượt chạy có log)
+
+| Thời gian thực | Sự kiện |
+|---|---|
+| t=23,42 | Tạo track `23FEE5D5` (lúc xe còn bị che) |
+| t=23,56 | Gửi OCR cho `23FEE5D5`: **không đọc được** (biển bị che), track chuyển sang `.failed` và **không được thử lại lần nào** |
+| t=23,66 | Hộp xe thay đổi đột ngột nên tạo track mới `5900E3C1` |
+| t=23,82 | Gửi OCR cho `5900E3C1`; ~215 ms sau đọc đúng `30A-614.58` |
+| ≈ t 24,0 – 24,5 | Nhãn hiện trên **đuôi xe khi xe đã ra mép trái** (ảnh 00:24), rồi track bị xoá vì rời khung |
+| t=23,95 | Một track khác (`B2B12406`) OCR biển bị cắt ở mép, đọc thành `30A-614.5`; **regex chấp nhận là `30A6145`**, tức là đọc sai mà vẫn được coi là hợp lệ |
+
+Lượt này nhãn có hiện nhưng quá muộn. Ở các lượt trước, ảnh chụp không bắt được nhãn. Kết quả phụ thuộc thời điểm detector và OCR chạy.
+
+Minh chứng:
+- Xe bị che ở 23,49 s: [l04_occluded_23.49s.png](report_assets/l04_occluded_23.49s.png)
+- Biển đọc được ở 23,69 s: [l04_plate_23.69s.png](report_assets/l04_plate_23.69s.png)
+- Biển bị cắt ở 23,99 s: [l04_plate_cut_23.99s.png](report_assets/l04_plate_cut_23.99s.png)
+- Ảnh quét 00:20–00:27 (00:23: hộp Hyundai bám vào đồ chơi; 00:24: nhãn Camry trên đuôi xe): [l04_sweep_20-27s.png](report_assets/l04_sweep_20-27s.png)
+
+#### Nguyên nhân gốc
+
+1. **Cửa sổ đọc được rất ngắn (~0,4 s)**, do xe bị che rồi rời khung ngay sau đó. Đây là đặc thù của tình huống này.
+2. **Độ trễ của pipeline ≈ 0,4–0,5 s** tính từ khung đầu tiên đọc được tới khi có nhãn: chờ lượt detector → tạo track → khung render kế tiếp mới gửi OCR → hàng đợi luân phiên detector/OCR → chạy OCR. Toàn bộ cửa sổ bị tiêu hết vào độ trễ. Số liệu đo trên simulator, nơi Core ML chạy CPU, không có Neural Engine; trên iPhone thật độ trễ sẽ thấp hơn.
+3. **Lần OCR thất bại không bao giờ được thử lại sớm.** `TrackingEngine.scheduleOCRIfNeeded` chỉ cho thử lại khi hộp xe cao gấp 1,4 lần lần thử trước (576 px → cần > 806 px, tức tới ~23,95 s, khi biển đã bị cắt). Ở lượt có log, xe được "cứu" chỉ vì tình cờ tạo track mới. Nếu track cũ vẫn được giữ thì sẽ không đọc lại kịp.
+4. **Biển bị cắt ở mép khung vẫn được OCR.** Biển bị cắt có thể cho ra chuỗi sai nhưng khớp regex (biển 4 số như `30V-4495` là hợp lệ, nên `30A-6145` cũng lọt qua).
+5. **Độ tin cậy OCR luôn ≈ 0** (L-11 bên dưới), nên không thể dùng ngưỡng độ tin cậy để loại các lần đọc kém.
+
+#### Đề xuất sửa (theo thứ tự ưu tiên)
+
+1. **Thử lại OCR sau một khoảng ngắn** (ví dụ ≥ 150–200 ms hoặc ~5 khung) khi lần trước `.failed` hoặc không hợp lệ, không chỉ khi xe lớn gấp 1,4 lần. Giới hạn số lần thử cho mỗi track (ví dụ 5).
+2. **Không OCR (hoặc không chấp nhận kết quả) khi crop biển số chạm mép khung hình**, để tránh đọc sai kiểu `30A-6145`.
+3. **Sửa L-11** để có độ tin cậy thật, rồi đặt ngưỡng chấp nhận.
+4. Giảm độ trễ: gửi OCR ngay khi tạo track cho xe đủ lớn (dùng luôn khung của lần detection), không chờ khung render kế tiếp. Ưu tiên job OCR của xe đang tiến sát mép khung.
+5. Đo lại trên iPhone thật để biết độ trễ thực tế.
+
+### L-11 (Trung bình, phát hiện khi điều tra L-04): Độ tin cậy OCR bị tính sai, luôn ≈ 0 (✅ ĐÃ SỬA, xem A0b)
+
+- Đã kiểm chứng: output `[1,40,838]` của `latin_PP-OCRv5_mobile_rec` **đã là xác suất** (tổng mỗi bước thời gian = 1,0; giá trị lớn nhất 0,72). Hàm `decode` trong [LicensePlateRecognizer.swift](POC_CV/Service/Tracking/LicensePlateRecognizer.swift) lại áp softmax thêm một lần. Kết quả là độ tin cậy mỗi ký tự ≈ e^p / (837 + e^p) ≈ 0,003 với mọi biển, kể cả biển đọc rõ.
+- Hệ quả: điều kiện `moreConfident` trong `VehiclePlateStore.store` không bao giờ đúng, và không thể lọc các lần đọc kém theo độ tin cậy.
+- **Sửa:** dùng trực tiếp xác suất của lớp thắng (`bestScore`), bỏ bước softmax.
+
+### L-12 (Thấp, quan sát sau khi sửa L-01): Hộp bám theo vật che khuất
+
+- Ảnh 00:23 lượt chạy có log: hộp `30V-4495` của xe Hyundai **bám sang bó đồ chơi** đang che xe. Optical flow đi theo vật ở phía trước. Detector không xác nhận nên track sẽ hết hạn sau tối đa 5 lượt detector (khoảng 0,5–1 s), nhưng trong lúc đó nhãn hiển thị sai chỗ.
+- **Hướng sửa:** chỉ hiển thị nhãn khi track được detector xác nhận gần đây (ví dụ `missedDetections == 0` hoặc ≤ 1), hoặc ẩn nhãn khi tracking confidence giảm mạnh.
 
 ### L-05 (Cần đo thêm): Footprint bộ nhớ ~0,93–0,97 GB trên simulator
 
@@ -225,7 +330,7 @@ Mức độ: **Cao** = chặn tính năng chính · **Trung bình** = sai hành 
 
 1. ~~Sửa **L-01** và **L-02**, rồi chạy lại TC-05 và TC-15.~~ ✅ Đã xong: 0 lỗi tracker, không còn hộp ma (A0).
 2. ~~Sửa **L-03**, chạy lại TC-10.~~ ✅ Đã xong (A0).
-3. Thêm log theo tầng và điều tra **L-04**.
+3. ~~Thêm log theo tầng, điều tra và sửa **L-04**, **L-11**.~~ ✅ Đã xong (A0b). Còn lại: L-12 (hộp bám vật che), và bỏ phiếu qua nhiều lần đọc để giảm đọc sai.
 4. Nghiệm thu lại trên **iPhone thật**: đo FPS thực tế, độ trễ từng model bằng Core ML Performance Report của Xcode, bộ nhớ bằng Instruments, và **CPU của tracking (L-10)**.
 5. Bổ sung thêm video thử: ban đêm, mưa, ngược sáng, biển 2 dòng, xe máy chạy cùng chiều (thấy biển sau).
 
@@ -756,6 +861,7 @@ Nếu `onnx2torch` báo không hỗ trợ op nào đó, có thể dùng bản Py
 | [report_assets/fixed_sweep_15-27s.png](report_assets/fixed_sweep_15-27s.png) | **Sau sửa:** quét 1 ảnh/giây, 00:15–00:27 |
 | [report_assets/fix_seek_paused.png](report_assets/fix_seek_paused.png) | **Sau sửa:** tua tới 00:16 khi pause, hình cập nhật đúng |
 | [report_assets/fix_play_after_seek.png](report_assets/fix_play_after_seek.png) | **Sau sửa:** Play sau khi tua, phát tiếp từ vị trí mới |
+| [report_assets/l04_fixed_22-25s.png](report_assets/l04_fixed_22-25s.png) | **Sau sửa L-04:** 00:22–00:25 của 3 lượt chạy (mỗi hàng 1 lượt), nhãn Camry hiện ở 00:24 |
 
 Lệnh tái lập build đã dùng:
 
